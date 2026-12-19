@@ -18,12 +18,13 @@ const {
   ipcMain,
   nativeTheme,
   nativeImage,
+  session,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
-const { spawn } = require('child_process');
+const { createWindowPolicy } = require('./window-policy');
 
 // The app was renamed from "Libre WebUI Frontend" to "Libre WebUI Desktop",
 // which moves the userData directory. Carry over the old directory once so
@@ -76,7 +77,6 @@ if (!gotTheLock) {
 // Keep references to prevent garbage collection
 let mainWindow = null;
 let splashWindow = null;
-let backendProcess = null;
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 const BACKEND_PORT = process.env.PORT || 3001;
@@ -89,6 +89,56 @@ const getResourcePath = (...segments) => {
   }
   return path.join(process.resourcesPath, ...segments);
 };
+
+// Where the window may go and what its pages may ask for.
+const windowPolicy = createWindowPolicy({
+  bundledRoots: [__dirname, getResourcePath('frontend', 'dist')],
+  landingPage: path.join(__dirname, 'landing.html'),
+});
+
+// Every permission a page asks for is decided here; what the rules do not
+// name is refused. The window can show a server the user typed in, and that
+// server's pages get no more than the app itself uses.
+function registerPermissionPolicy() {
+  const pageUrl = () => (mainWindow ? mainWindow.webContents.getURL() : '');
+  const fromWindow = webContents =>
+    Boolean(mainWindow) && webContents === mainWindow.webContents;
+  session.defaultSession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      callback(
+        fromWindow(webContents) &&
+          windowPolicy.permissionGranted({
+            permission,
+            isMainFrame: details.isMainFrame,
+            pageUrl: pageUrl(),
+            requestingUrl: details.requestingUrl,
+            mediaTypes: details.mediaTypes || [],
+          })
+      );
+    }
+  );
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) =>
+      fromWindow(webContents) &&
+      windowPolicy.permissionGranted({
+        permission,
+        isMainFrame: details ? details.isMainFrame : undefined,
+        pageUrl: pageUrl(),
+        requestingUrl: requestingOrigin,
+        // A check carries one media type at a time, when it carries any.
+        mediaTypes:
+          details && details.mediaType && details.mediaType !== 'unknown'
+            ? [details.mediaType]
+            : undefined,
+      })
+  );
+}
+
+// No page may embed a <webview>: it would be a second window outside these
+// rules.
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('will-attach-webview', event => event.preventDefault());
+});
 
 // Create splash screen while loading
 function createSplashWindow() {
@@ -103,6 +153,7 @@ function createSplashWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
     },
   });
 
@@ -132,9 +183,22 @@ function createMainWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      // The renderer runs in the Chromium sandbox: a flaw in page content
+      // does not reach the operating system through the renderer process.
+      sandbox: true,
       webSecurity: true,
       preload: path.join(__dirname, 'preload.js'),
     },
+  });
+
+  // The window shows web servers (the local backend, a chosen server, a
+  // sign-in provider on the way through) and this app's own bundled pages.
+  // Page content must not be able to take it anywhere else: another local
+  // file would run with this window's preload API.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!windowPolicy.mayNavigate(mainWindow.webContents.getURL(), url)) {
+      event.preventDefault();
+    }
   });
 
   // Handle external links
@@ -227,19 +291,51 @@ function probeServer(baseUrl) {
 // server must not be able to invoke these channels.
 const isLandingSender = event => {
   try {
-    const senderUrl = new URL(event.senderFrame.url);
+    // The page itself, never a frame inside it, and this app's own file:
+    // another file that happens to be named landing.html is not it.
     return (
-      senderUrl.protocol === 'file:' &&
-      senderUrl.pathname.endsWith('/landing.html')
+      event.senderFrame.parent === null &&
+      windowPolicy.isLandingPage(event.senderFrame.url)
     );
   } catch {
     return false;
   }
 };
 
-function loadLocalApp(window) {
+// Whether the local backend serves the interface itself.
+function localBackendServesInterface() {
+  return new Promise(resolve => {
+    const request = http.get(`http://localhost:${BACKEND_PORT}/`, response => {
+      const type = String(response.headers['content-type'] || '');
+      response.resume();
+      // The mark is how a server says it keeps browser sessions in a cookie
+      // for pages it serves itself. One without it keeps the bundled copy.
+      resolve(
+        response.statusCode === 200 &&
+          type.includes('text/html') &&
+          response.headers['x-libre-auth'] === '1'
+      );
+    });
+    request.on('error', () => resolve(false));
+    request.setTimeout(2000, () => {
+      request.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function loadLocalApp(window) {
   if (isDev) {
     window.loadURL(`http://localhost:${FRONTEND_PORT}`);
+    return;
+  }
+  // Prefer the interface the backend serves: page and API then share one
+  // origin, so the session lives in an HttpOnly cookie that page script
+  // cannot read, and the backend accepts its WebSocket. The bundled copy is
+  // the fallback for a backend that serves no interface; it runs from
+  // file://, which can hold no cookie and keeps a token in page storage.
+  if (await localBackendServesInterface()) {
+    window.loadURL(`http://localhost:${BACKEND_PORT}`);
     return;
   }
   const frontendPath = getResourcePath('frontend', 'dist', 'index.html');
@@ -285,7 +381,7 @@ function registerLandingHandlers() {
   ipcMain.on('landing-launch-local', event => {
     if (!isLandingSender(event) || !mainWindow) return;
     saveLandingChoice({ mode: 'local' });
-    loadLocalApp(mainWindow);
+    void loadLocalApp(mainWindow);
   });
 
   ipcMain.handle('landing-probe-local', async event => {
@@ -352,37 +448,6 @@ async function checkBackend() {
       resolve(false);
     });
   });
-}
-
-// Start backend in a new Terminal window (macOS)
-function startBackendInTerminal() {
-  const projectRoot = isDev
-    ? path.join(__dirname, '..')
-    : path.join(process.resourcesPath, '..');
-
-  // Use AppleScript to open Terminal and run the backend
-  const script = `
-    tell application "Terminal"
-      activate
-      do script "cd '${projectRoot}' && npm run dev:backend"
-    end tell
-  `;
-
-  backendProcess = spawn('osascript', ['-e', script], {
-    detached: true,
-    stdio: 'ignore',
-  });
-
-  backendProcess.unref();
-  console.log('Started backend in Terminal');
-}
-
-// Stop backend process
-function stopBackend() {
-  if (backendProcess) {
-    backendProcess.kill();
-    backendProcess = null;
-  }
 }
 
 // Create application menu
@@ -488,6 +553,7 @@ function createMenu() {
 
 // Main application startup
 async function main() {
+  registerPermissionPolicy();
   createSplashWindow();
   createMenu();
 
@@ -500,8 +566,6 @@ async function main() {
       console.log(
         'Backend not detected - please start it manually with: npm run dev:backend'
       );
-      // Disabled auto-start in Terminal for now
-      // startBackendInTerminal();
     }
 
     // Create main window
@@ -520,7 +584,7 @@ async function main() {
         showLanding(window);
       }
     } else {
-      loadLocalApp(window);
+      await loadLocalApp(window);
     }
 
     // Open DevTools in dev mode
@@ -549,14 +613,9 @@ app.on('second-instance', () => {
 });
 
 app.on('window-all-closed', () => {
-  stopBackend();
   if (process.platform !== 'darwin') {
     app.quit();
   }
-});
-
-app.on('before-quit', () => {
-  stopBackend();
 });
 
 app.on('activate', () => {
