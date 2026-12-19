@@ -19,7 +19,7 @@
     "build:linux": "npm run prepare:app && electron-builder build --linux --publish never",
     "verify:mac": "bash scripts/verify-macos-artifact.sh",
     "icons": "node scripts/generate-icons.js",
-    "test": "node --test scripts/test-desktop-packaging.mjs scripts/test-window-policy.mjs"
+    "test": "node --test scripts/test-desktop-packaging.mjs scripts/test-window-policy.mjs scripts/test-external-links.mjs"
   },
   "devDependencies": {
     "electron": "42.11.18",

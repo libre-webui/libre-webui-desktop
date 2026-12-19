@@ -48,6 +48,37 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 });
 
+// Tell the main process which link the user has just activated. It opens a
+// link in the browser by itself only after such a report; a window that
+// script opens, from this page or from a frame inside it, is put to the user
+// first. Frames have no preload, so they cannot report a click, and a click
+// made by script is not a trusted event.
+const reportActivatedLink = event => {
+  if (!event.isTrusted) return;
+  const path =
+    typeof event.composedPath === 'function' ? event.composedPath() : [];
+  for (const node of path) {
+    if (!node || node.nodeType !== 1) continue;
+    const name = String(node.localName || '').toLowerCase();
+    if (name !== 'a' && name !== 'area') continue;
+    // An SVG link keeps its address in an animated string.
+    const address =
+      typeof node.href === 'string' ? node.href : node.href?.baseVal;
+    if (!address) return;
+    try {
+      ipcRenderer.send(
+        'link-activated',
+        new URL(address, document.baseURI).href
+      );
+    } catch {
+      // Not an address; there is nothing to report.
+    }
+    return;
+  }
+};
+window.addEventListener('click', reportActivatedLink, true);
+window.addEventListener('auxclick', reportActivatedLink, true);
+
 // Let the renderer tune native-only details without turning the entire
 // document into a draggable region. App.tsx and Sidebar.tsx own the explicit
 // title-bar drag surfaces so page and menu scroll gestures stay interactive.

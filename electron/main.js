@@ -25,6 +25,7 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const { createWindowPolicy } = require('./window-policy');
+const { createExternalLinkGate, describeAddress } = require('./external-links');
 
 // The app was renamed from "Libre WebUI Frontend" to "Libre WebUI Desktop",
 // which moves the userData directory. Carry over the old directory once so
@@ -141,6 +142,46 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 // Create splash screen while loading
+// Links that leave the app: see external-links.js for the rule.
+const externalLinks = createExternalLinkGate();
+// A click report and the window request it belongs to travel separately, so
+// the report may arrive a moment after the request.
+const CLICK_REPORT_GRACE_MS = 150;
+
+function openFromPage(url) {
+  const address = describeAddress(url);
+  // Malformed addresses and schemes other than the web's are refused.
+  if (!address) return;
+  if (externalLinks.takeClick(address.href, Date.now())) {
+    shell.openExternal(address.href);
+    return;
+  }
+  setTimeout(() => {
+    if (externalLinks.takeClick(address.href, Date.now())) {
+      shell.openExternal(address.href);
+      return;
+    }
+    if (!mainWindow || !externalLinks.beginAsking(Date.now())) return;
+    dialog
+      .showMessageBox(mainWindow, {
+        type: 'question',
+        buttons: ['Cancel', 'Open'],
+        defaultId: 0,
+        cancelId: 0,
+        message: `Open ${address.host} in your browser?`,
+        detail: `${address.shown}\n\nThis request came from the page, not from a link you clicked.`,
+      })
+      .then(
+        ({ response }) => response === 1,
+        () => false
+      )
+      .then(agreed => {
+        externalLinks.doneAsking(Date.now());
+        if (agreed) shell.openExternal(address.href);
+      });
+  }, CLICK_REPORT_GRACE_MS);
+}
+
 function createSplashWindow() {
   splashWindow = new BrowserWindow({
     width: 400,
@@ -201,16 +242,10 @@ function createMainWindow() {
     }
   });
 
-  // Handle external links
+  // No page gets a second window. A web address goes to the browser, once
+  // the user has clicked that link or agreed to it.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const target = new URL(url);
-      if (target.protocol === 'http:' || target.protocol === 'https:') {
-        shell.openExternal(target.toString());
-      }
-    } catch {
-      // Refuse malformed and non-web schemes.
-    }
+    openFromPage(url);
     return { action: 'deny' };
   });
 
@@ -435,6 +470,22 @@ function registerLandingHandlers() {
 }
 
 registerLandingHandlers();
+
+// The page reports the link the user has just activated. Only the page the
+// main window shows is heard, never a frame inside it or another window.
+ipcMain.on('link-activated', (event, url) => {
+  try {
+    if (
+      mainWindow &&
+      event.sender === mainWindow.webContents &&
+      event.senderFrame.parent === null
+    ) {
+      externalLinks.linkClicked(url, Date.now());
+    }
+  } catch {
+    // A frame that is gone has nothing to report.
+  }
+});
 
 // Check if backend is running
 async function checkBackend() {
