@@ -19,7 +19,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
-const { createWindowPolicy } = require('../electron/window-policy.js');
+const {
+  createWindowPolicy,
+  MAX_WINDOWS,
+} = require('../electron/window-policy.js');
 
 const appDir = path.join(repoRoot, 'electron');
 const interfaceDir = path.join(repoRoot, 'app', 'frontend', 'dist');
@@ -213,6 +216,92 @@ test('a permission is granted only to the page on show, and only what it uses', 
   );
   assert.equal(ask('geolocation', { isMainFrame: false }), false);
   assert.equal(ask('notifications', { isMainFrame: false }), false);
+});
+
+test('a page gets a second window onto itself and nothing else', () => {
+  const open = (pageUrl, target, openWindows = 1) =>
+    policy.secondWindowAddress({ pageUrl, target, openWindows });
+
+  // A server's page: any address of that server.
+  assert.equal(open(server, '/c/2'), 'https://chat.example.test/c/2');
+  assert.equal(
+    open(server, 'https://chat.example.test/work/7?tab=files#top'),
+    'https://chat.example.test/work/7?tab=files#top'
+  );
+  assert.equal(
+    open('http://localhost:3001/chat', '/c/2'),
+    'http://localhost:3001/c/2'
+  );
+  for (const target of [
+    'https://elsewhere.example.test/c/2',
+    '//elsewhere.example.test/c/2',
+    'http://chat.example.test/c/2',
+    'https://chat.example.test:8443/c/2',
+    'https://user:secret@chat.example.test/c/2',
+    'https://chat.example.test.elsewhere.test/c/2',
+    'javascript:alert(1)',
+    'data:text/html,<p>x</p>',
+    'blob:https://chat.example.test/5b3f',
+    'file:///etc/passwd',
+    landing,
+    bundledInterface,
+    'https://[bad',
+  ]) {
+    assert.equal(open(server, target), null, target);
+  }
+
+  // The bundled interface: the same file at another route.
+  assert.equal(open(bundledInterface, '#/c/2'), `${bundledInterface}#/c/2`);
+  assert.equal(
+    open(
+      `${bundledInterface}#/c/1`,
+      `${new URL(bundledInterface).pathname}#/work/7`
+    ),
+    `${bundledInterface}#/work/7`
+  );
+  for (const target of [
+    landing,
+    fileUrl(interfaceDir, 'assets', 'index.js'),
+    fileUrl(repoRoot, 'package.json'),
+    'file:///etc/passwd',
+    `${bundledInterface}/../../../../package.json`,
+    'https://chat.example.test/c/2',
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(open(bundledInterface, target), null, target);
+  }
+
+  // The landing page steers the app; it gets no second window.
+  assert.equal(open(landing, '#x'), null);
+  assert.equal(open(landing, bundledInterface), null);
+  // Neither does a local file that is not the app's, or a page that is none.
+  assert.equal(open('file:///tmp/elsewhere/index.html', '#/c/2'), null);
+  assert.equal(open('about:blank', '/c/2'), null);
+  assert.equal(open('not a url', '/c/2'), null);
+
+  // Only a written address is read.
+  for (const target of [null, undefined, 7, {}, ['/c/2']]) {
+    assert.equal(open(server, target), null);
+  }
+
+  // There is a limit, and an uncounted request is refused.
+  assert.equal(MAX_WINDOWS, 8);
+  assert.equal(
+    open(server, '/c/2', MAX_WINDOWS - 1),
+    'https://chat.example.test/c/2'
+  );
+  assert.equal(open(server, '/c/2', MAX_WINDOWS), null);
+  assert.equal(open(server, '/c/2', MAX_WINDOWS + 50), null);
+  for (const openWindows of [undefined, null, NaN, '1', 1.5]) {
+    assert.equal(
+      policy.secondWindowAddress({
+        pageUrl: server,
+        target: '/c/2',
+        openWindows,
+      }),
+      null
+    );
+  }
 });
 
 test('the main process applies the rules to every window', () => {

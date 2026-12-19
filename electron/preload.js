@@ -32,6 +32,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // System
   openExternal: url => ipcRenderer.send('open-external', url),
 
+  // A second window onto the interface, at one of its own addresses. The
+  // main process decides whether it opens and where; a frame inside the
+  // page has no preload and so no such call to make.
+  openWindow: address => ipcRenderer.send('open-window', String(address)),
+
   // Landing page choices; the main process only honors these when the
   // bundled landing page itself is the sender.
   landing: {

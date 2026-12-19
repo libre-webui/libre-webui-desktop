@@ -151,13 +151,19 @@ test('the app wires the rule in: no page opens the browser directly', () => {
     main.indexOf('setWindowOpenHandler'),
     main.indexOf('setWindowOpenHandler') + 200
   );
-  assert.match(handler, /openFromPage\(url\)/);
+  assert.match(handler, /openFromPage\(window, url\)/);
   assert.match(handler, /action: 'deny'/);
   assert.doesNotMatch(handler, /shell\.openExternal/);
+  // One handler, set where every interface window is made.
+  assert.equal(main.match(/setWindowOpenHandler\(/g)?.length, 1);
 
-  // The click report is honoured from the main window's own page only.
-  const report = main.slice(main.indexOf("ipcMain.on('link-activated'"));
-  assert.match(report, /event\.sender === mainWindow\.webContents/);
+  // The click report is honoured from an interface window's own page only,
+  // and counts for that window. test-app-windows.mjs runs this for real.
+  const report = main.slice(
+    main.indexOf("ipcMain.on('link-activated'"),
+    main.indexOf("ipcMain.on('open-window'")
+  );
+  assert.match(report, /appWindows\.get\(appWindowOf\(event\.sender\)\)/);
   assert.match(report, /event\.senderFrame\.parent === null/);
 
   // Frames must not get the preload, or they could report clicks.

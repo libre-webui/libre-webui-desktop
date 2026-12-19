@@ -78,6 +78,25 @@ if (!gotTheLock) {
 // Keep references to prevent garbage collection
 let mainWindow = null;
 let splashWindow = null;
+// Every window that shows the interface, with the links it saw clicked. The
+// main window is the first; the interface may ask for more ('open-window').
+const appWindows = new Map();
+
+/** The interface window these web contents belong to, if any. */
+const appWindowOf = webContents => {
+  for (const window of appWindows.keys()) {
+    if (!window.isDestroyed() && window.webContents === webContents) {
+      return window;
+    }
+  }
+  return null;
+};
+
+/** The interface window in front, or the main one when none is. */
+const currentAppWindow = () => {
+  const focused = BrowserWindow.getFocusedWindow();
+  return focused && appWindows.has(focused) ? focused : mainWindow;
+};
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 const BACKEND_PORT = process.env.PORT || 3001;
@@ -101,9 +120,9 @@ const windowPolicy = createWindowPolicy({
 // name is refused. The window can show a server the user typed in, and that
 // server's pages get no more than the app itself uses.
 function registerPermissionPolicy() {
-  const pageUrl = () => (mainWindow ? mainWindow.webContents.getURL() : '');
-  const fromWindow = webContents =>
-    Boolean(mainWindow) && webContents === mainWindow.webContents;
+  // Only a window that shows the interface is answered, and each one is
+  // judged by the page it shows itself.
+  const fromWindow = webContents => appWindowOf(webContents) !== null;
   session.defaultSession.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
       callback(
@@ -111,7 +130,7 @@ function registerPermissionPolicy() {
           windowPolicy.permissionGranted({
             permission,
             isMainFrame: details.isMainFrame,
-            pageUrl: pageUrl(),
+            pageUrl: webContents.getURL(),
             requestingUrl: details.requestingUrl,
             mediaTypes: details.mediaTypes || [],
           })
@@ -124,7 +143,7 @@ function registerPermissionPolicy() {
       windowPolicy.permissionGranted({
         permission,
         isMainFrame: details ? details.isMainFrame : undefined,
-        pageUrl: pageUrl(),
+        pageUrl: webContents.getURL(),
         requestingUrl: requestingOrigin,
         // A check carries one media type at a time, when it carries any.
         mediaTypes:
@@ -141,17 +160,18 @@ app.on('web-contents-created', (_event, contents) => {
   contents.on('will-attach-webview', event => event.preventDefault());
 });
 
-// Create splash screen while loading
-// Links that leave the app: see external-links.js for the rule.
-const externalLinks = createExternalLinkGate();
+// Links that leave the app: see external-links.js for the rule. Each window
+// keeps its own account of clicks and questions.
 // A click report and the window request it belongs to travel separately, so
 // the report may arrive a moment after the request.
 const CLICK_REPORT_GRACE_MS = 150;
 
-function openFromPage(url) {
+function openFromPage(window, url) {
   const address = describeAddress(url);
   // Malformed addresses and schemes other than the web's are refused.
   if (!address) return;
+  const externalLinks = appWindows.get(window);
+  if (!externalLinks) return;
   if (externalLinks.takeClick(address.href, Date.now())) {
     shell.openExternal(address.href);
     return;
@@ -161,9 +181,11 @@ function openFromPage(url) {
       shell.openExternal(address.href);
       return;
     }
-    if (!mainWindow || !externalLinks.beginAsking(Date.now())) return;
+    if (window.isDestroyed() || !externalLinks.beginAsking(Date.now())) {
+      return;
+    }
     dialog
-      .showMessageBox(mainWindow, {
+      .showMessageBox(window, {
         type: 'question',
         buttons: ['Cancel', 'Open'],
         defaultId: 0,
@@ -182,6 +204,7 @@ function openFromPage(url) {
   }, CLICK_REPORT_GRACE_MS);
 }
 
+// Create splash screen while loading
 function createSplashWindow() {
   splashWindow = new BrowserWindow({
     width: 400,
@@ -202,8 +225,9 @@ function createSplashWindow() {
   splashWindow.center();
 }
 
-// Create the main application window
-function createMainWindow() {
+// Create a window that shows the interface, with every rule attached. A
+// second window opens beside the one that asked for it.
+function createAppWindow({ beside } = {}) {
   // Get icon for Linux
   let windowIcon;
   if (process.platform === 'linux') {
@@ -211,12 +235,23 @@ function createMainWindow() {
     windowIcon = nativeImage.createFromPath(iconPath);
   }
 
-  mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 900,
+  let placement = { width: 1400, height: 900 };
+  if (beside) {
+    const bounds = beside.getNormalBounds();
+    placement = {
+      x: bounds.x + 28,
+      y: bounds.y + 28,
+      width: bounds.width,
+      height: bounds.height,
+    };
+  }
+
+  const window = new BrowserWindow({
+    ...placement,
     minWidth: 800,
     minHeight: 600,
-    show: false,
+    // The main window waits behind the splash screen until it has drawn.
+    show: Boolean(beside),
     icon: windowIcon,
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 12, y: 12 },
@@ -236,34 +271,49 @@ function createMainWindow() {
   // sign-in provider on the way through) and this app's own bundled pages.
   // Page content must not be able to take it anywhere else: another local
   // file would run with this window's preload API.
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!windowPolicy.mayNavigate(mainWindow.webContents.getURL(), url)) {
+  appWindows.set(window, createExternalLinkGate());
+
+  window.webContents.on('will-navigate', (event, url) => {
+    if (!windowPolicy.mayNavigate(window.webContents.getURL(), url)) {
       event.preventDefault();
     }
   });
 
-  // No page gets a second window. A web address goes to the browser, once
-  // the user has clicked that link or agreed to it.
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    openFromPage(url);
+  // No page opens a window by itself. A web address goes to the browser,
+  // once the user has clicked that link or agreed to it. A second window
+  // onto the interface is asked for on 'open-window'.
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    openFromPage(window, url);
     return { action: 'deny' };
   });
 
+  window.on('closed', () => {
+    appWindows.delete(window);
+    // The windows that remain keep a main window among them.
+    if (mainWindow === window) {
+      mainWindow = appWindows.keys().next().value || null;
+    }
+  });
+
+  return window;
+}
+
+// Create the main application window
+function createMainWindow() {
+  const window = createAppWindow();
+  mainWindow = window;
+
   // Show window when ready
-  mainWindow.once('ready-to-show', () => {
+  window.once('ready-to-show', () => {
     if (splashWindow) {
       splashWindow.close();
       splashWindow = null;
     }
-    mainWindow.show();
-    mainWindow.focus();
+    window.show();
+    window.focus();
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
-
-  return mainWindow;
+  return window;
 }
 
 // Where the last landing choice is remembered: {mode: 'local'} or
@@ -414,9 +464,10 @@ function fetchLocalVersion() {
 
 function registerLandingHandlers() {
   ipcMain.on('landing-launch-local', event => {
-    if (!isLandingSender(event) || !mainWindow) return;
+    const window = isLandingSender(event) ? appWindowOf(event.sender) : null;
+    if (!window) return;
     saveLandingChoice({ mode: 'local' });
-    void loadLocalApp(mainWindow);
+    void loadLocalApp(window);
   });
 
   ipcMain.handle('landing-probe-local', async event => {
@@ -444,7 +495,8 @@ function registerLandingHandlers() {
   });
 
   ipcMain.handle('landing-connect', async (event, rawUrl) => {
-    if (!isLandingSender(event) || !mainWindow) {
+    const window = isLandingSender(event) ? appWindowOf(event.sender) : null;
+    if (!window) {
       return { ok: false, error: 'Not available right now.' };
     }
     let url;
@@ -464,26 +516,54 @@ function registerLandingHandlers() {
       };
     }
     saveLandingChoice({ mode: 'remote', url: base });
-    mainWindow.loadURL(base);
+    if (window.isDestroyed()) {
+      return { ok: false, error: 'Not available right now.' };
+    }
+    window.loadURL(base);
     return { ok: true };
   });
 }
 
 registerLandingHandlers();
 
-// The page reports the link the user has just activated. Only the page the
-// main window shows is heard, never a frame inside it or another window.
+// The page reports the link the user has just activated. Only the page an
+// interface window shows is heard, never a frame inside it or another kind
+// of window, and the report counts for that window alone.
 ipcMain.on('link-activated', (event, url) => {
   try {
-    if (
-      mainWindow &&
-      event.sender === mainWindow.webContents &&
-      event.senderFrame.parent === null
-    ) {
+    const externalLinks = appWindows.get(appWindowOf(event.sender));
+    if (externalLinks && event.senderFrame.parent === null) {
       externalLinks.linkClicked(url, Date.now());
     }
   } catch {
     // A frame that is gone has nothing to report.
+  }
+});
+
+// The interface asks for a second window onto itself: there are no tabs
+// here, so this is what its "Open in new tab" does. Only the page an
+// interface window shows may ask, never a frame inside it, and the rule in
+// window-policy.js decides where the window opens, if it opens at all.
+ipcMain.on('open-window', (event, target) => {
+  try {
+    const asking = appWindowOf(event.sender);
+    if (!asking || event.senderFrame.parent !== null) return;
+    const address = windowPolicy.secondWindowAddress({
+      pageUrl: event.senderFrame.url,
+      target,
+      openWindows: appWindows.size,
+    });
+    if (!address) return;
+    const second = createAppWindow({ beside: asking });
+    second.loadURL(address).catch(error => {
+      // Nothing loaded, so an empty window is all there would be to show.
+      // A load that another navigation replaced (-3) is not a failure.
+      if (error && error.errno !== -3 && !second.isDestroyed()) {
+        second.destroy();
+      }
+    });
+  } catch {
+    // A frame that is gone has nothing to ask for.
   }
 });
 
@@ -513,8 +593,9 @@ function createMenu() {
           label: 'Preferences...',
           accelerator: 'CmdOrCtrl+,',
           click: () => {
-            if (mainWindow) {
-              mainWindow.webContents.executeJavaScript(
+            const window = currentAppWindow();
+            if (window) {
+              window.webContents.executeJavaScript(
                 'window.dispatchEvent(new CustomEvent("open-settings"))'
               );
             }
@@ -524,7 +605,15 @@ function createMenu() {
           label: 'Switch Server…',
           click: () => {
             fs.rmSync(getLandingChoicePath(), { force: true });
-            if (mainWindow) showLanding(mainWindow);
+            const window = currentAppWindow();
+            if (!window) return;
+            // The window in front chooses the next server; the others show
+            // the one being left.
+            mainWindow = window;
+            for (const other of [...appWindows.keys()]) {
+              if (other !== window) other.close();
+            }
+            showLanding(window);
           },
         },
         { type: 'separator' },

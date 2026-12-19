@@ -27,6 +27,8 @@ const PAGE_PERMISSIONS = new Set([
 ]);
 // Frames inside the page (previews of generated content) get less.
 const FRAME_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
+// How many windows may show the interface at once.
+const MAX_WINDOWS = 8;
 
 const parse = url => {
   try {
@@ -81,6 +83,43 @@ function createWindowPolicy({ bundledRoots, landingPage }) {
     return false;
   };
 
+  /**
+   * Where a second window opens when the page at `pageUrl` asks for one at
+   * `target`, or null when it gets none. A page gets another window onto
+   * itself and nothing else: the same server, or the same bundled interface
+   * at another route. The landing page gets none, and nobody gets more than
+   * `MAX_WINDOWS`.
+   */
+  const secondWindowAddress = ({ pageUrl, target, openWindows }) => {
+    if (!Number.isInteger(openWindows) || openWindows >= MAX_WINDOWS) {
+      return null;
+    }
+    const page = parse(pageUrl);
+    if (!page || typeof target !== 'string') return null;
+    let wanted;
+    try {
+      wanted = new URL(target, page);
+    } catch {
+      return null;
+    }
+    if (page.protocol === 'http:' || page.protocol === 'https:') {
+      // The scheme is compared as well: a blob: address reports the origin
+      // of the page that made it.
+      return wanted.protocol === page.protocol &&
+        wanted.origin === page.origin &&
+        !wanted.username &&
+        !wanted.password
+        ? wanted.href
+        : null;
+    }
+    if (page.protocol === 'file:') {
+      const pageFile = bundledFilePath(page.href);
+      if (pageFile === null || pageFile === landing) return null;
+      return bundledFilePath(wanted.href) === pageFile ? wanted.href : null;
+    }
+    return null;
+  };
+
   const sameSite = (pageUrl, requestingUrl) => {
     const page = parse(pageUrl);
     const asking = parse(requestingUrl);
@@ -116,7 +155,13 @@ function createWindowPolicy({ bundledRoots, landingPage }) {
     return true;
   };
 
-  return { isBundledPage, isLandingPage, mayNavigate, permissionGranted };
+  return {
+    isBundledPage,
+    isLandingPage,
+    mayNavigate,
+    permissionGranted,
+    secondWindowAddress,
+  };
 }
 
-module.exports = { createWindowPolicy };
+module.exports = { createWindowPolicy, MAX_WINDOWS };
