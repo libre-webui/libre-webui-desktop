@@ -130,12 +130,14 @@ class FakeWindow extends EventEmitter {
   }
 }
 
+const aboutPanels = [];
 const app = new EventEmitter();
 Object.assign(app, {
   isPackaged: false,
   name: 'Libre WebUI',
   getPath: () => userData,
   getVersion: () => '0.0.0-test',
+  setAboutPanelOptions: options => aboutPanels.push(options),
   requestSingleInstanceLock: () => true,
   whenReady: () => Promise.resolve(),
   quit() {},
@@ -216,6 +218,22 @@ const microphone = (window, requestingUrl) =>
       mediaTypes: ['audio'],
     });
   });
+
+test('only Linux configures the About panel with the app version and icon', () => {
+  if (process.platform !== 'linux') {
+    assert.equal(aboutPanels.length, 0);
+    return;
+  }
+  assert.equal(aboutPanels.length, 1);
+  const [panel] = aboutPanels;
+  assert.equal(panel.applicationName, app.name);
+  assert.equal(panel.applicationVersion, app.getVersion());
+  assert.equal(
+    panel.iconPath,
+    path.join(__dirname, '../electron/assets/icons/256x256.png')
+  );
+  assert.ok(fs.existsSync(panel.iconPath));
+});
 
 test('the app starts with one window, on the landing page', () => {
   assert.equal(appWindows().length, 1);
